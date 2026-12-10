@@ -1,6 +1,8 @@
 ﻿cmake_minimum_required(VERSION 3.10)
 project(LightmeterAddon CXX C)
 add_executable (LightmeterAddon "disp_panel.cpp" "disp_panel.h" "input_handler.cpp" "input_handler.h" "light_meter.cpp" "light_meter.h" "main_app.cpp" "top_frame.cpp" "top_frame.h")
+add_executable (LightmeterCLI "lightmeter_cli.cpp" "light_meter.cpp" "light_meter.h")
+set_property(TARGET LightmeterCLI PROPERTY CXX_STANDARD 11)
 target_include_directories(LightmeterAddon PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/lvgl
     ${CMAKE_CURRENT_SOURCE_DIR}

@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 Build (Debug & Release)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is installed
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+
+      - name: Configure and build (x64-debug)
+        run: |
+          cmake --preset x64-debug
+          cmake --build out/build/x64-debug
+
+      - name: Configure and build (x64-release)
+        run: |
+          cmake --preset x64-release
+          cmake --build out/build/x64-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LightmeterAddon-windows-x64
+          path: out/build/x64-release/LightmeterAddon.exe
+          if-no-files-found: error
