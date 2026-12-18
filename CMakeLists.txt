@@ -1,42 +1,61 @@
-﻿cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.10)
 project(LightmeterAddon CXX C)
-add_executable (LightmeterAddon "disp_panel.cpp" "disp_panel.h" "input_handler.cpp" "input_handler.h" "light_meter.cpp" "light_meter.h" "main_app.cpp" "top_frame.cpp" "top_frame.h")
-add_executable (LightmeterCLI "lightmeter_cli.cpp" "light_meter.cpp" "light_meter.h")
-set_property(TARGET LightmeterCLI PROPERTY CXX_STANDARD 11)
-target_include_directories(LightmeterAddon PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/lvgl
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-set(LV_CONF_PATH ${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h CACHE STRING "" FORCE)
-add_subdirectory(lvgl)
-target_link_libraries(LightmeterAddon PRIVATE lvgl)
-if (MSVC)
-  # lvgl's CMakeLists globs in all src/**/*.S files regardless of target
-  # architecture/config; lv_blend_helium.S is ARM Helium assembly in GNU
-  # syntax, which cl.exe can't assemble (it silently no-ops and leaves the
-  # link step with a missing .obj). LV_USE_DRAW_SW_ASM is NONE for this
-  # build (see lv_conf.h), so the file is unused - drop it from the target.
-  get_target_property(_lvgl_sources lvgl SOURCES)
-  list(FILTER _lvgl_sources EXCLUDE REGEX "lv_blend_helium\\.S$")
-  set_target_properties(lvgl PROPERTIES SOURCES "${_lvgl_sources}")
-  unset(_lvgl_sources)
-endif()
-if (CMAKE_VERSION VERSION_GREATER 3.12)
-  set_property(TARGET LightmeterAddon PROPERTY CXX_STANDARD 20)
-endif()
 
-if (MSVC)
-  target_compile_options(LightmeterAddon PRIVATE $<$<CONFIG:Release>:/O2>)
-elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(LightmeterAddon PRIVATE $<$<CONFIG:Release>:-O2>)
-endif()
+add_library(lightmeter_core STATIC
+    "disp_panel.cpp"
+    "disp_panel.h"
+    "gfx_fb.cpp"
+    "gfx_fb.h"
+    "input_handler.cpp"
+    "input_handler.h"
+    "light_meter.cpp"
+    "light_meter.h"
+    "top_frame.cpp"
+    "top_frame.h"
+)
+target_include_directories(lightmeter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_property(TARGET lightmeter_core PROPERTY CXX_STANDARD 17)
+
+add_executable(LightmeterCLI "lightmeter_cli.cpp" "light_meter.cpp" "light_meter.h")
+set_property(TARGET LightmeterCLI PROPERTY CXX_STANDARD 11)
 
 if (WIN32)
-  # This is a GUI app (LVGL's Windows/GDI driver owns the visible window) -
-  # build it as a Windows-subsystem app so a console window doesn't also
-  # pop up, while still entering through the plain int main() above.
-  set_target_properties(LightmeterAddon PROPERTIES WIN32_EXECUTABLE TRUE)
-  if (MSVC)
-    target_link_options(LightmeterAddon PRIVATE /ENTRY:mainCRTStartup)
-  endif()
+    add_executable(LightmeterAddon "main_app.cpp")
+    target_link_libraries(LightmeterAddon PRIVATE lightmeter_core user32 gdi32)
+    if (CMAKE_VERSION VERSION_GREATER 3.12)
+        set_property(TARGET LightmeterAddon PROPERTY CXX_STANDARD 17)
+    endif()
+    set_target_properties(LightmeterAddon PROPERTIES WIN32_EXECUTABLE TRUE)
+    if (MSVC)
+        target_link_options(LightmeterAddon PRIVATE /ENTRY:mainCRTStartup)
+    endif()
+endif()
+
+foreach(_target IN ITEMS lightmeter_core LightmeterCLI)
+    if (MSVC)
+        target_compile_options(${_target} PRIVATE /W4 $<$<CONFIG:Release>:/O2>)
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${_target} PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O2>)
+    endif()
+endforeach()
+
+if (WIN32)
+    if (MSVC)
+        target_compile_options(LightmeterAddon PRIVATE /W4 $<$<CONFIG:Release>:/O2>)
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(LightmeterAddon PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O2>)
+    endif()
+endif()
+
+include(CTest)
+if (BUILD_TESTING)
+    add_executable(LightmeterTests "tests/lightmeter_tests.cpp")
+    target_link_libraries(LightmeterTests PRIVATE lightmeter_core)
+    set_property(TARGET LightmeterTests PROPERTY CXX_STANDARD 17)
+    if (MSVC)
+        target_compile_options(LightmeterTests PRIVATE /W4)
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(LightmeterTests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME LightmeterTests COMMAND LightmeterTests)
 endif()

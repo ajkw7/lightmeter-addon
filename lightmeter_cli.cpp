@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 namespace
@@ -40,6 +41,24 @@ namespace
             return true;
         }
         return false;
+    }
+
+    // "1/244 s" for sub-second speeds (two fixed decimals would round them to 0.00), plain seconds otherwise.
+    std::string format_shutter(float seconds)
+    {
+        std::ostringstream out;
+        if (!std::isfinite(seconds) || seconds <= 0.0f)
+        {
+            out << "invalid";
+            return out.str();
+        }
+        if (seconds < 0.95f && (1.0f / seconds) <= 1e9f)
+            out << "1/" << std::fixed << std::setprecision(0) << std::round(1.0f / seconds) << " s";
+        else if (seconds < 0.95f)
+            out << std::scientific << std::setprecision(2) << seconds << " s";
+        else
+            out << std::fixed << std::setprecision(seconds < 10.0f ? 1 : 0) << seconds << " s";
+        return out.str();
     }
 
     bool option_value(int argc, char** argv, int* index, const char** value)
@@ -162,7 +181,8 @@ int main(int argc, char** argv)
                   << "Exposure compensation: " << compensation << " stops\n"
                   << "Exposure EV: " << exposure_ev << "\n"
                   << "Aperture: f/" << aperture << "\n"
-                  << "Shutter: " << shutter << " seconds\n";
+                  << "Shutter: " << format_shutter(shutter) << " ("
+                  << std::defaultfloat << std::setprecision(4) << shutter << " seconds)\n";
     }
     return 0;
 }

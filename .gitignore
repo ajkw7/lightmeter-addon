@@ -18,6 +18,7 @@ CTestTestfile.cmake
 install_manifest.txt
 compile_commands.json
 CMakeUserPresets.json
+_deps/
 
 # Ninja
 .ninja_log
@@ -36,6 +37,8 @@ CMakeUserPresets.json
 
 # VS Code
 .vscode/
+.idea/
+*.swp
 
 # Compiled objects / binaries
 *.obj
@@ -58,3 +61,8 @@ CMakeUserPresets.json
 # OS files
 Thumbs.db
 .DS_Store
+Desktop.ini
+
+# Local environment
+.env
+.env.local

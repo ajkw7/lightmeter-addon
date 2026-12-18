@@ -15,8 +15,6 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - uses: ilammy/msvc-dev-cmd@v1
 
@@ -30,11 +28,13 @@ jobs:
         run: |
           cmake --preset x64-debug
           cmake --build out/build/x64-debug
+          ctest --test-dir out/build/x64-debug --output-on-failure
 
       - name: Configure and build (x64-release)
         run: |
           cmake --preset x64-release
           cmake --build out/build/x64-release
+          ctest --test-dir out/build/x64-release --output-on-failure
 
       - uses: actions/upload-artifact@v4
         with:
