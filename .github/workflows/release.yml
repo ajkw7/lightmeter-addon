@@ -30,8 +30,6 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - uses: ilammy/msvc-dev-cmd@v1
 

@@ -1,14 +1,15 @@
 #pragma once
 
-#include "lvgl.h"
+#include "gfx_fb.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* ------------------------------------------------------------------------
- * Data model  (equivalent of the wx TextAlign / Button / Menu structs)
+ * Data model
  * ------------------------------------------------------------------------ */
 
 typedef enum
@@ -20,21 +21,21 @@ typedef enum
 
 typedef struct
 {
-    lv_area_t   rect;          /* x1,y1,x2,y2 - build with RECT_XYWH() below */
-    const char* text;
-    const char* value;
+    fb_area_t    rect;          /* x1,y1,x2,y2 - build with RECT_XYWH() below */
+    const char*  text;
+    const char*  value;
     text_align_t align;
-    bool        selectable;
-    bool        small_font;
+    bool         selectable;
+    bool         small_font;
 } button_t;
 
 typedef struct
 {
     const button_t* buttons;
-    int              button_count;
+    int             button_count;
 } menu_t;
 
-/* Helper to build an lv_area_t the same way wxRect(x,y,w,h) was used */
+/* Helper to build an fb_area_t the same way wxRect(x,y,w,h) was used */
 #define RECT_XYWH(x, y, w, h) { (x), (y), (x) + (w) - 1, (y) + (h) - 1 }
 
 /* ------------------------------------------------------------------------
@@ -43,39 +44,34 @@ typedef struct
 
 typedef struct disp_panel_s disp_panel_t;
 
-/* Creates the panel (a canvas widget) as a child of `parent` and starts the
- * blinking-arrow timer. Mirrors dispPanel::dispPanel(wxWindow*). */
-disp_panel_t* disp_panel_create(lv_obj_t* parent);
+/* Creates the 128x64 RGB565 panel and initializes default meter state. */
+disp_panel_t* disp_panel_create(void);
 
-/* Destroys the panel, its canvas buffer and its timer. */
+/* Destroys the panel and frees its memory. */
 void disp_panel_destroy(disp_panel_t* panel);
 
-/* The underlying LVGL widget (canvas). Use this to add it to a group,
- * position it, etc. */
-lv_obj_t* disp_panel_get_obj(disp_panel_t* panel);
+/* Returns the 128x64 RGB565 pixel buffer (FB_WIDTH * FB_HEIGHT uint16_t) for
+ * DMA/SPI OLED transfer or desktop blitting, or NULL if panel is NULL. */
+const uint16_t* disp_panel_framebuffer(const disp_panel_t* panel);
 
-/* -------- navigation / activation (was public in dispPanel) ------------ */
+/* Dirty-tracking helpers so hardware/desktop drivers only flush on redraw. */
+bool disp_panel_is_dirty(const disp_panel_t* panel);
+void disp_panel_clear_dirty(disp_panel_t* panel);
+
+/* Call every ~300 ms to blink the OVR/UDR exposure overflow indicator. */
+void disp_panel_blink_tick(disp_panel_t* panel);
+
+/* -------- navigation / activation ------------------------------------- */
 void disp_panel_move_selection(disp_panel_t* panel, int dx, int dy);
 void disp_panel_select_cell(disp_panel_t* panel, int index);
 void disp_panel_activate_selected(disp_panel_t* panel);
 int  disp_panel_get_selected(const disp_panel_t* panel);
 
-/* Adjusts (cycles) the value/option index of the currently selected field,
- * e.g. Up/Down on the f/, Cmp, Spd or ISO cell (present on every shooting
- * screen - C1/A1/Z1/F1/F2). dir is +1 or -1. No-op on fields that are
- * read-outs rather than user-editable (e.g. f/ when shutter-priority is
- * active, or any of that screen's own metering fields). */
+/* Adjusts (cycles) the value/option index of the currently selected field. */
 void disp_panel_adjust_selected(disp_panel_t* panel, int dir);
 
-/* -------- value setters (was public in dispPanel) ----------------------- */
-
-/* Primary meter reading (incident/reflective), in EV @ ISO 100, as
- * produced by the light sensor for the F1/F2 (flash) screens.
- * Recomputes the suggested f/ or Spd and the exposure-error indicator. */
+/* -------- value setters ----------------------------------------------- */
 void disp_panel_set_meter_ev100(disp_panel_t* panel, float ev100);
-
-/* Roll angle for the LVL horizon indicator, in degrees (+ = clockwise
- * tilt). Feed this from an accelerometer/tilt sensor on real hardware. */
 void disp_panel_set_roll_deg(disp_panel_t* panel, float degrees);
 
 void disp_panel_set_ev_val(disp_panel_t* panel, float value);
@@ -93,8 +89,6 @@ void disp_panel_set_g_val(disp_panel_t* panel, int value);
 void disp_panel_set_b_val(disp_panel_t* panel, int value);
 void disp_panel_set_ct_val(disp_panel_t* panel, float value);
 
-/* SetMenu() was `private` + `friend class inputHandler` in the wx version.
- * Exposed here for input_handler.c; treat as internal API. */
 void disp_panel_set_menu(disp_panel_t* panel, int menu);
 
 #ifdef __cplusplus
