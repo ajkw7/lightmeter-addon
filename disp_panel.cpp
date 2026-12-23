@@ -1,18 +1,13 @@
 #include "disp_panel.h"
 #include "light_meter.h"
+#include "stop_tables.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include <time.h>
 
 #define ARRAY_LEN(a) (int)(sizeof(a) / sizeof((a)[0]))
 #define DEG2RAD(d) ((d) * 3.14159265f / 180.0f)
-
-/* Minimum enforced gap between F2's t.1/t.5 readings, in seconds - matches
- * the "%.1f" display precision so their delta always rounds to a visibly
- * non-zero, negative number rather than "0.0". */
-#define FT_GAP_MIN 0.1f
 
 #define PANEL_W FB_WIDTH
 #define PANEL_H FB_HEIGHT
@@ -35,16 +30,6 @@
  * Option tables (verbatim from dispPanel.cpp)
  * ------------------------------------------------------------------------ */
 
-static const char* fstOptions[] =
-{
-    "0.7","0.8","0.9","1","1.1","1.2","1.4","1.6","1.8","2","2.2","2.5",
-    "2.8","3.2","3.6","4","4.5","5.0","5.6","6.3","7.1","8","9","10","11",
-    "13","14","16","18","20","22","25","29","32","36","40","45","51","57",
-    "64","72","81","90","102","114","128","144","161","180","205","220",
-    "256","290","313","360","410","444","512","581","627","720","813",
-    "875","1k",
-};
-
 static const char* cmpOptions[] =
 {
     "-2","-1 2/3","-1 1/3","-1","-2/3","-1/3","0","+1/3","+2/3","+1",
@@ -56,16 +41,6 @@ static const char* isoOptions[] =
     "1","3","4","5","6","8","10","12","16","20","25","32","40","50","64",
     "80","100","125","160","200","250","320","400","500","640","800","850",
     "1000","1250","1600","2000","2500","3200",
-};
-
-static const char* spdOptions[] =
-{
-    "1h","45m","30m","23m","15m","12m","8m","6m","4m","3m","2m","1.5m","1m",
-    "45s","30s","22.5s","15s","12s","8s","6s","4s","3s","2s","1.5s","1s",
-    "3/4s","1/2s","1/3s","1/4s","1/6s","1/8s","1/12s","1/15s","1/22s",
-    "1/30s","1/45s","1/60s","1/90s","1/125s","1/180s","1/250s","1/375s",
-    "1/500s","1/750s","1/1000s","1/1500s","1/2000s","1/3000s","1/4000s",
-    "1/6000s","1/8000s",
 };
 
 /* ------------------------------------------------------------------------
@@ -97,7 +72,7 @@ static const char* spdOptions[] =
     { RECT_XYWH(80,16,48,16),  "f/",  "", TEXT_ALIGN_LEFT, true, false }, \
     /* Spd: Up/Down-editable only while priority_mode has it locked. */ \
     { RECT_XYWH(80,32,48,16),  "Spd", "", TEXT_ALIGN_LEFT, true, false }, \
-    /* Cmp: always directly editable. Lives in the bottom-right corner, \
+    /* Cmp: always directly editable; Enter flips its direction. Lives in the bottom-right corner, \
      * freed up the same way as ISO's corner. */ \
     { RECT_XYWH(88,48,40,16),  "Cmp", "", TEXT_ALIGN_LEFT, true, false }
 
@@ -207,10 +182,38 @@ static bool disp_panel_is_shooting_menu(int menu_index)
  * disp_panel_t
  * ------------------------------------------------------------------------ */
 
+/* Which readings and read-outs hold a value. The rest are shown as "--". */
+enum
+{
+    HAVE_EV        = 1 << 0,
+    HAVE_EV1       = 1 << 1,
+    HAVE_EV2       = 1 << 2,
+    HAVE_EV_DELTA  = 1 << 3,
+    HAVE_METER_EV  = 1 << 4,
+    HAVE_F1T       = 1 << 5,
+    HAVE_F2T       = 1 << 6,
+    HAVE_FT_DELTA  = 1 << 7,
+    HAVE_CT        = 1 << 8,
+    HAVE_LS        = 1 << 9,
+    HAVE_US        = 1 << 10,
+    HAVE_VS        = 1 << 11,
+    HAVE_R         = 1 << 12,
+    HAVE_G         = 1 << 13,
+    HAVE_B         = 1 << 14,
+    HAVE_ROLL      = 1 << 15,
+    HAVE_LUV       = HAVE_LS | HAVE_US | HAVE_VS,
+    HAVE_RGB       = HAVE_R | HAVE_G | HAVE_B
+};
+
 struct disp_panel_s
 {
     fb_t         fb;
     bool         dirty;
+
+    lm_sensor_t  sensor; /* read is NULL when none is attached */
+    unsigned     have;   /* HAVE_* bits */
+    bool         color_read; /* L*u*v* follow a color reading, rather than set by the host */
+    bool         solved; /* the current screen has the readings its exposure needs */
 
     int          menu_index;
     const menu_t* current_menu;
@@ -223,9 +226,11 @@ struct disp_panel_s
 
     int          fst_index;
     int          cmp_index;
+    bool         cmp_adds_light; /* does +1 mean a stop more light, or less? */
     int          iso_index;
     int          spd_index;
 
+    float        exposure_error; /* stops, positive = more light than balanced */
     int          arrow_position;
     bool         arrow_left_overflow;
     bool         arrow_right_overflow;
@@ -252,6 +257,11 @@ static int iso_idx(const disp_panel_t* panel)      { return panel->current_menu-
 static int fstop_idx(const disp_panel_t* panel)    { return panel->current_menu->button_count - 3; }
 static int spd_idx(const disp_panel_t* panel)      { return panel->current_menu->button_count - 2; }
 static int cmp_idx(const disp_panel_t* panel)      { return panel->current_menu->button_count - 1; }
+
+/* A setting the user locked is always known; one the meter picks needs a reading. */
+static bool fstop_known(const disp_panel_t* panel) { return panel->solved || panel->priority_mode == PRIORITY_APERTURE; }
+static bool spd_known(const disp_panel_t* panel)   { return panel->solved || panel->priority_mode == PRIORITY_SHUTTER; }
+static bool iso_known(const disp_panel_t* panel)   { return panel->solved || !panel->iso_auto; }
 
 /* forward decls */
 static void disp_panel_redraw(disp_panel_t* panel);
@@ -373,12 +383,6 @@ static void draw_label(fb_t* fb, int32_t x, int32_t y,
 
 disp_panel_t* disp_panel_create(void)
 {
-    /* Seeds jitter_reading()'s rand() calls so the desktop build's
-     * simulated readings vary run to run instead of replaying the same
-     * fixed sequence every launch. */
-    static bool rng_seeded = false;
-    if (!rng_seeded) { srand((unsigned)time(NULL)); rng_seeded = true; }
-
     disp_panel_t* panel = (disp_panel_t*)calloc(1, sizeof(disp_panel_t));
     if (!panel) return NULL;
 
@@ -390,24 +394,19 @@ disp_panel_t* disp_panel_create(void)
     panel->iso_auto      = false; /* manual ISO by default, like a real camera */
     panel->priority_mode = PRIORITY_APERTURE;
 
+    /* Looked up by value, so editing the tables can't shift the defaults. */
+    panel->iso_index = lm_nearest_option(isoOptions, ARRAY_LEN(isoOptions), 100.0f, 1);
+    panel->fst_index = lm_nearest_option(fstOptions, ARRAY_LEN(fstOptions), 8.0f, 1);
+    panel->spd_index = lm_nearest_option(spdOptions, ARRAY_LEN(spdOptions), 1.0f / 60.0f, 1);
+    panel->cmp_index = lm_nearest_option(cmpOptions, ARRAY_LEN(cmpOptions), 0.0f, 0);
+    panel->cmp_adds_light = true; /* camera convention */
+
     panel->arrow_position       = 64;
     panel->arrow_left_overflow  = false;
     panel->arrow_right_overflow = false;
     panel->show_arrow           = true;
 
-    panel->meterEv100 = 12.0f; /* ~overcast daylight, a reasonable power-on default */
-    panel->rollDeg = 0.0f;
-
-    panel->evVal = 12.0f;
-    panel->evVal1 = 11.0f;
-    panel->evVal2 = 13.0f;
-    panel->evValDelta = panel->evVal2 - panel->evVal1;
-    panel->f1t = 1.2f; /* t.1 (10% threshold) - always >= f2t/t.5 below */
-    panel->f2t = 1.1f;
-    panel->ftDelta = panel->f1t - panel->f2t; /* magnitude - display adds the "-" */
-    panel->rVal = 1; /* 1:1 = flash matches ambient, no boost - unrelated to colorR below */
-    panel->ctVal = 5500.0f; /* ~daylight, a reasonable power-on default for S2 too */
-    disp_panel_derive_color_from_ct(panel); /* fills lsVal/usVal/vsVal/colorR/gVal/bVal */
+    panel->rVal = 1; /* 1:1 = flash matches ambient, no boost - unrelated to colorR */
 
     disp_panel_recompute(panel);
     return panel;
@@ -552,38 +551,23 @@ void disp_panel_set_menu(disp_panel_t* panel, int menu)
 }
 
 /* ------------------------------------------------------------------------
- * Simulated readings  (desktop stand-in for the real photodiode/color
- * sensor - Enter on a readout field "takes a reading" the way pressing
- * the trigger on a real spot/flash/color meter would.)
+ * Readings - Enter on a readout field "takes a reading" from the attached
+ * sensor, the way pressing the trigger on a real spot/flash/color meter
+ * would.
  * ------------------------------------------------------------------------ */
 
-/* A real sensor re-reads whatever it's still pointed at, so back-to-back
- * presses land near the last value rather than jumping anywhere in range -
- * a bounded random walk instead of a fresh uniform draw. */
-static float jitter_reading(float base, float spread, float lo, float hi)
+/* Derives L*u*v* from panel->ctVal and the ambient spot EV via real
+ * colorimetry: L* rides the EV (brighter scene -> lighter reading, roughly);
+ * u* and v* come from the CCT's chromaticity relative to the D65 "white"
+ * reference. Called whenever either reading changes. Without both, L*u*v*
+ * stay empty. */
+static void disp_panel_derive_luv(disp_panel_t* panel)
 {
-    float r = ((float)(rand() % 2001) - 1000.0f) / 1000.0f; /* -1..1 */
-    float v = base + r * spread;
-    if (v < lo) v = lo;
-    if (v > hi) v = hi;
-    return v;
-}
+    if (!panel->color_read) return; /* no color reading, or the host set its own values */
+    panel->have &= ~(unsigned)HAVE_LUV;
+    if (!(panel->have & HAVE_EV)) return;
 
-/* Derives the RGB swatch and L*u*v* from panel->ctVal via real colorimetry
- * (lm_cct_to_rgb, lm_cct_to_uv) rather than storing independent fake
- * numbers: L* rides the ambient EV (brighter scene -> lighter reading,
- * roughly); u* and v* come from the CCT's chromaticity relative to the
- * D65 "white" reference. Called both at startup (so the very first frame
- * is already self-consistent) and after each simulated reading. */
-static void disp_panel_derive_color_from_ct(disp_panel_t* panel)
-{
-    int r, g, b;
-    lm_cct_to_rgb(panel->ctVal, &r, &g, &b);
-    panel->colorR = r;
-    panel->gVal = g;
-    panel->bVal = b;
-
-    float frac = (panel->meterEv100 + 2.0f) / 20.0f; /* ~[-2,18] EV -> ~[0,1] */
+    float frac = (panel->evVal + 2.0f) / 20.0f; /* ~[-2,18] EV -> ~[0,1] */
     if (frac < 0.001f) frac = 0.001f;
     if (frac > 1.0f) frac = 1.0f;
     float L_star = 116.0f * cbrtf(frac) - 16.0f;
@@ -598,14 +582,78 @@ static void disp_panel_derive_color_from_ct(disp_panel_t* panel)
     panel->lsVal = (int)lroundf(L_star);
     panel->usVal = (int)lroundf(u_star);
     panel->vsVal = (int)lroundf(v_star);
+    panel->have |= HAVE_LUV;
 }
 
-/* S2's "take a color reading" - simulates a new ambient CCT and re-derives
- * everything from it. */
-static void disp_panel_take_color_reading(disp_panel_t* panel)
+/* Derives the RGB swatch from panel->ctVal, and L*u*v* with it. */
+static void disp_panel_derive_color_from_ct(disp_panel_t* panel)
 {
-    panel->ctVal = jitter_reading(panel->ctVal, 800.0f, 2000.0f, 10000.0f);
-    disp_panel_derive_color_from_ct(panel);
+    int r, g, b;
+    lm_cct_to_rgb(panel->ctVal, &r, &g, &b);
+    panel->colorR = r;
+    panel->gVal = g;
+    panel->bVal = b;
+    panel->have |= HAVE_RGB;
+    panel->color_read = true;
+    disp_panel_derive_luv(panel);
+}
+
+/* A failed reading empties the field: the previous value may no longer be
+ * what the meter is pointed at. */
+static void disp_panel_take_reading(disp_panel_t* panel, lm_reading_t what)
+{
+    if (!panel->sensor.read) return;
+
+    float* field;
+    unsigned bit;
+    switch (what)
+    {
+    case LM_READ_SPOT:           field = &panel->evVal;      bit = HAVE_EV;       break;
+    case LM_READ_SPOT_SHADOW:    field = &panel->evVal1;     bit = HAVE_EV1;      break;
+    case LM_READ_SPOT_HIGHLIGHT: field = &panel->evVal2;     bit = HAVE_EV2;      break;
+    case LM_READ_FLASH:          field = &panel->meterEv100; bit = HAVE_METER_EV; break;
+    case LM_READ_FLASH_T1:       field = &panel->f1t;        bit = HAVE_F1T;      break;
+    case LM_READ_FLASH_T5:       field = &panel->f2t;        bit = HAVE_F2T;      break;
+    case LM_READ_COLOR:          field = &panel->ctVal;      bit = HAVE_CT;       break;
+    default: return;
+    }
+
+    float value = 0.0f;
+    if (panel->sensor.read(panel->sensor.ctx, what, &value) && isfinite(value))
+    {
+        *field = value;
+        panel->have |= bit;
+        if (what == LM_READ_COLOR) disp_panel_derive_color_from_ct(panel);
+    }
+    else
+    {
+        panel->have &= ~bit;
+        if (what == LM_READ_COLOR)
+        {
+            panel->have &= ~(unsigned)(HAVE_RGB | HAVE_LUV);
+            panel->color_read = false;
+        }
+    }
+    if (what == LM_READ_SPOT) disp_panel_derive_luv(panel);
+}
+
+void disp_panel_set_sensor(disp_panel_t* panel, const lm_sensor_t* sensor)
+{
+    if (!panel) return;
+    if (sensor) panel->sensor = *sensor;
+    else        panel->sensor = lm_sensor_t();
+    /* Values from the old sensor must not pass for the new one's. */
+    panel->have = 0;
+    panel->color_read = false;
+    disp_panel_recompute(panel);
+}
+
+void disp_panel_read_all(disp_panel_t* panel)
+{
+    if (!panel) return;
+    for (int what = 0; what < LM_READ_COUNT; what++)
+        disp_panel_take_reading(panel, (lm_reading_t)what);
+    disp_panel_recompute(panel);
 }
 
 void disp_panel_activate_selected(disp_panel_t* panel)
@@ -627,49 +675,37 @@ void disp_panel_activate_selected(disp_panel_t* panel)
         {
             panel->iso_auto = !panel->iso_auto;
         }
+        else if (panel->selected == cmp_idx(panel))
+        {
+            panel->cmp_adds_light = !panel->cmp_adds_light;
+        }
     }
 
     /* Take a reading on whichever field is selected, for the menus whose
-     * readout cells were made selectable above - the desktop-build
-     * equivalent of pressing the meter's trigger while aimed at that
-     * field's subject. */
+     * readout cells were made selectable above - the equivalent of pressing
+     * the meter's trigger while aimed at that field's subject. */
     switch (panel->menu_index)
     {
     case MENU_S2:
-        if (panel->selected == 0) disp_panel_take_color_reading(panel);
+        if (panel->selected == 0) disp_panel_take_reading(panel, LM_READ_COLOR);
         break;
     case MENU_C1:
-        if (panel->selected == 0) panel->evVal = jitter_reading(panel->evVal, 1.5f, -2.0f, 18.0f);
+        if (panel->selected == 0) disp_panel_take_reading(panel, LM_READ_SPOT);
         break;
     case MENU_A1:
     case MENU_Z1:
         /* A1 and Z1 read/write the same shadow (evVal1) and highlight
          * (evVal2) spot readings - take it on either screen and both the
          * average and the zone placement pick it up. */
-        if (panel->selected == 0) panel->evVal1 = jitter_reading(panel->evVal1, 1.5f, -2.0f, 18.0f);
-        else if (panel->selected == 1) panel->evVal2 = jitter_reading(panel->evVal2, 1.5f, -2.0f, 18.0f);
+        if (panel->selected == 0) disp_panel_take_reading(panel, LM_READ_SPOT_SHADOW);
+        else if (panel->selected == 1) disp_panel_take_reading(panel, LM_READ_SPOT_HIGHLIGHT);
         break;
     case MENU_F1:
-        panel->meterEv100 = (panel->selected == 0)
-            ? jitter_reading(panel->meterEv100, 1.5f, -2.0f, 18.0f) : panel->meterEv100;
+        if (panel->selected == 0) disp_panel_take_reading(panel, LM_READ_FLASH);
         break;
     case MENU_F2:
-        /* t.1/t.5 are decay times for the same pop - t.1 (time above 10%
-         * of peak) is always *strictly* longer than t.5 (time above 50%
-         * of peak): a real flash's output decays smoothly, so the two
-         * thresholds can never be crossed by the same instant, unlike an
-         * idealized step-function discharge. Enforce a minimum gap (not
-         * just non-crossing) so a re-triggered single field can't collapse
-         * the two onto the same value - matching FT_GAP_MIN to the "%.1f"
-         * display precision means the delta never rounds to "0.0" either. */
-        if (panel->selected == 1)
-        {
-            panel->f1t = fmaxf(jitter_reading(panel->f1t, 0.4f, 0.1f, 5.0f), panel->f2t + FT_GAP_MIN);
-        }
-        else if (panel->selected == 2)
-        {
-            panel->f2t = fmaxf(fminf(jitter_reading(panel->f2t, 0.4f, 0.1f, 5.0f), panel->f1t - FT_GAP_MIN), 0.1f);
-        }
+        if (panel->selected == 1) disp_panel_take_reading(panel, LM_READ_FLASH_T1);
+        else if (panel->selected == 2) disp_panel_take_reading(panel, LM_READ_FLASH_T5);
         break;
     default:
         break;
@@ -709,10 +745,25 @@ static void disp_panel_set_arrow_from_error(disp_panel_t* panel, float error_sto
 {
     panel->arrow_position = EXPOSURE_CENTER;
     if (!isfinite(error_stops)) error_stops = 0.0f;
+    panel->exposure_error = error_stops;
     if (error_stops < -100.0f) error_stops = -100.0f;
     if (error_stops > 100.0f) error_stops = 100.0f;
     disp_panel_move_arrow(panel, (int)lroundf(error_stops * EXPOSURE_PX_PER_STOP));
 }
+
+float disp_panel_get_aperture(const disp_panel_t* panel)       { return panel && fstop_known(panel) ? lm_parse_stop_token(fstOptions[panel->fst_index]) : 0.0f; }
+float disp_panel_get_shutter_s(const disp_panel_t* panel)      { return panel && spd_known(panel) ? lm_parse_stop_token(spdOptions[panel->spd_index]) : 0.0f; }
+float disp_panel_get_iso(const disp_panel_t* panel)            { return panel && iso_known(panel) ? lm_parse_stop_token(isoOptions[panel->iso_index]) : 0.0f; }
+float disp_panel_get_exposure_error(const disp_panel_t* panel) { return panel ? panel->exposure_error : 0.0f; }
+
+void disp_panel_set_cmp_adds_light(disp_panel_t* panel, bool adds_light)
+{
+    if (!panel) return;
+    panel->cmp_adds_light = adds_light;
+    disp_panel_recompute(panel);
+}
+
+bool disp_panel_get_cmp_adds_light(const disp_panel_t* panel) { return panel ? panel->cmp_adds_light : false; }
 
 void disp_panel_blink_tick(disp_panel_t* panel)
 {
@@ -730,26 +781,26 @@ void disp_panel_blink_tick(disp_panel_t* panel)
 
 /* These feed the exposure calculation for whichever menu reads them, so
  * they recompute the suggested f//Spd and the error indicator. */
-void disp_panel_set_meter_ev100(disp_panel_t* panel, float value)  { if (!panel || !isfinite(value)) return; panel->meterEv100 = value;  disp_panel_recompute(panel); }
-void disp_panel_set_ev_val(disp_panel_t* panel, float value)       { if (!panel || !isfinite(value)) return; panel->evVal = value;       disp_panel_recompute(panel); }
-void disp_panel_set_ev_val1(disp_panel_t* panel, float value)      { if (!panel || !isfinite(value)) return; panel->evVal1 = value;      disp_panel_recompute(panel); }
-void disp_panel_set_ev_val2(disp_panel_t* panel, float value)      { if (!panel || !isfinite(value)) return; panel->evVal2 = value;      disp_panel_recompute(panel); }
-void disp_panel_set_f1t(disp_panel_t* panel, float value)          { if (!panel || !isfinite(value)) return; panel->f1t = value;         disp_panel_recompute(panel); }
-void disp_panel_set_f2t(disp_panel_t* panel, float value)          { if (!panel || !isfinite(value)) return; panel->f2t = value;         disp_panel_recompute(panel); }
+void disp_panel_set_meter_ev100(disp_panel_t* panel, float value)  { if (!panel || !isfinite(value)) return; panel->meterEv100 = value; panel->have |= HAVE_METER_EV; disp_panel_recompute(panel); }
+void disp_panel_set_ev_val(disp_panel_t* panel, float value)       { if (!panel || !isfinite(value)) return; panel->evVal = value; panel->have |= HAVE_EV; disp_panel_derive_luv(panel); disp_panel_recompute(panel); }
+void disp_panel_set_ev_val1(disp_panel_t* panel, float value)      { if (!panel || !isfinite(value)) return; panel->evVal1 = value; panel->have |= HAVE_EV1; disp_panel_recompute(panel); }
+void disp_panel_set_ev_val2(disp_panel_t* panel, float value)      { if (!panel || !isfinite(value)) return; panel->evVal2 = value; panel->have |= HAVE_EV2; disp_panel_recompute(panel); }
+void disp_panel_set_f1t(disp_panel_t* panel, float value)          { if (!panel || !isfinite(value)) return; panel->f1t = value; panel->have |= HAVE_F1T; disp_panel_recompute(panel); }
+void disp_panel_set_f2t(disp_panel_t* panel, float value)          { if (!panel || !isfinite(value)) return; panel->f2t = value; panel->have |= HAVE_F2T; disp_panel_recompute(panel); }
 void disp_panel_set_r_val(disp_panel_t* panel, int value)          { if (!panel) return; panel->rVal = (value < 1) ? 1 : value;        disp_panel_recompute(panel); }
 
 /* Pure read-outs / display-only fields - no exposure calc depends on them. */
-void disp_panel_set_ev_val_delta(disp_panel_t* panel, float value) { if (!panel || !isfinite(value)) return; panel->evValDelta = value;  disp_panel_redraw(panel); }
-void disp_panel_set_ft_delta(disp_panel_t* panel, float value)     { if (!panel || !isfinite(value)) return; panel->ftDelta = value;     disp_panel_redraw(panel); }
-void disp_panel_set_ls_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->lsVal = value;       disp_panel_redraw(panel); }
-void disp_panel_set_us_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->usVal = value;       disp_panel_redraw(panel); }
-void disp_panel_set_vs_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->vsVal = value;       disp_panel_redraw(panel); }
-void disp_panel_set_g_val(disp_panel_t* panel, int value)          { if (!panel) return; panel->gVal = value;        disp_panel_redraw(panel); }
-void disp_panel_set_b_val(disp_panel_t* panel, int value)          { if (!panel) return; panel->bVal = value;        disp_panel_redraw(panel); }
-void disp_panel_set_ct_val(disp_panel_t* panel, float value)       { if (!panel || !isfinite(value)) return; panel->ctVal = value;       disp_panel_redraw(panel); }
+void disp_panel_set_ev_val_delta(disp_panel_t* panel, float value) { if (!panel || !isfinite(value)) return; panel->evValDelta = value; panel->have |= HAVE_EV_DELTA; disp_panel_redraw(panel); }
+void disp_panel_set_ft_delta(disp_panel_t* panel, float value)     { if (!panel || !isfinite(value)) return; panel->ftDelta = value; panel->have |= HAVE_FT_DELTA; disp_panel_redraw(panel); }
+void disp_panel_set_ls_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->lsVal = value; panel->have |= HAVE_LS; panel->color_read = false; disp_panel_redraw(panel); }
+void disp_panel_set_us_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->usVal = value; panel->have |= HAVE_US; panel->color_read = false; disp_panel_redraw(panel); }
+void disp_panel_set_vs_val(disp_panel_t* panel, int value)         { if (!panel) return; panel->vsVal = value; panel->have |= HAVE_VS; panel->color_read = false; disp_panel_redraw(panel); }
+void disp_panel_set_g_val(disp_panel_t* panel, int value)          { if (!panel) return; panel->gVal = value; panel->have |= HAVE_G; disp_panel_redraw(panel); }
+void disp_panel_set_b_val(disp_panel_t* panel, int value)          { if (!panel) return; panel->bVal = value; panel->have |= HAVE_B; disp_panel_redraw(panel); }
+void disp_panel_set_ct_val(disp_panel_t* panel, float value)       { if (!panel || !isfinite(value)) return; panel->ctVal = value; panel->have |= HAVE_CT; panel->color_read = false; disp_panel_redraw(panel); }
 
 /* LVL is a cosmetic display, not part of the exposure engine - just redraw. */
-void disp_panel_set_roll_deg(disp_panel_t* panel, float degrees)   { if (!panel || !isfinite(degrees)) return; panel->rollDeg = degrees;   disp_panel_redraw(panel); }
+void disp_panel_set_roll_deg(disp_panel_t* panel, float degrees)   { if (!panel || !isfinite(degrees)) return; panel->rollDeg = degrees; panel->have |= HAVE_ROLL; disp_panel_redraw(panel); }
 
 /* ------------------------------------------------------------------------
  * Exposure engine - the actual "light meter" math.
@@ -816,6 +867,12 @@ void disp_panel_adjust_selected(disp_panel_t* panel, int dir)
     }
 }
 
+static void disp_panel_mark(disp_panel_t* panel, unsigned bits, bool have)
+{
+    if (have) panel->have |= bits;
+    else      panel->have &= ~bits;
+}
+
 static void disp_panel_recompute(disp_panel_t* panel)
 {
     if (panel->menu_index == MENU_S2)
@@ -827,17 +884,21 @@ static void disp_panel_recompute(disp_panel_t* panel)
 
     float source_ev100;
     float extra_stops = 0.0f;
+    unsigned needs;
 
     switch (panel->menu_index)
     {
     case MENU_C1:
         source_ev100 = panel->evVal;
+        needs = HAVE_EV;
         break;
     case MENU_A1:
         /* Average metering: split the difference between a shadow (L) and
          * highlight (H) spot reading. */
         panel->evValDelta = panel->evVal2 - panel->evVal1;
         source_ev100 = (panel->evVal1 + panel->evVal2) / 2.0f;
+        needs = HAVE_EV1 | HAVE_EV2;
+        disp_panel_mark(panel, HAVE_EV_DELTA, (panel->have & needs) == needs);
         break;
     case MENU_Z1:
         /* Ansel Adams zone system: evVal1/evVal2 are shadow/highlight
@@ -848,6 +909,7 @@ static void disp_panel_recompute(disp_panel_t* panel)
          * it may (evVal2 stays on screen so you can see the resulting
          * spread and back off if it's blowing out). */
         source_ev100 = panel->evVal1;
+        needs = HAVE_EV1;
         extra_stops = 2.0f;
         break;
     case MENU_F1:
@@ -855,6 +917,7 @@ static void disp_panel_recompute(disp_panel_t* panel)
          * "4" for a 4:1 ratio - convert from that linear ratio to stops
          * (4:1 = 2 stops) rather than treating the number as stops. */
         source_ev100 = panel->meterEv100;
+        needs = HAVE_METER_EV;
         extra_stops = log2f(fmaxf((float)panel->rVal, 1.0f));
         break;
     case MENU_F2:
@@ -868,15 +931,29 @@ static void disp_panel_recompute(disp_panel_t* panel)
          * light output, which is already captured by meterEv100
          * regardless of the pop's duration. */
         panel->ftDelta = panel->f1t - panel->f2t; /* magnitude - display adds the "-" */
+        disp_panel_mark(panel, HAVE_FT_DELTA, (panel->have & (HAVE_F1T | HAVE_F2T)) == (HAVE_F1T | HAVE_F2T));
         source_ev100 = panel->meterEv100;
+        needs = HAVE_METER_EV;
         extra_stops = log2f(fmaxf((float)panel->rVal, 1.0f));
         break;
     default:
         source_ev100 = panel->meterEv100;
+        needs = HAVE_METER_EV;
         break;
     }
 
-    float cmp = lm_parse_stop_token(cmpOptions[panel->cmp_index]);
+    panel->solved = (panel->have & needs) == needs;
+    if (!panel->solved)
+    {
+        /* Nothing to expose for: leave the settings alone and hide the needle. */
+        disp_panel_set_arrow_from_error(panel, 0.0f);
+        disp_panel_redraw(panel);
+        return;
+    }
+
+    /* As an EV shift: a higher target EV means less light. */
+    float cmp_ev = lm_parse_stop_token(cmpOptions[panel->cmp_index]);
+    if (panel->cmp_adds_light) cmp_ev = -cmp_ev;
 
     /* Auto-ISO: prefer ISO 100 and only raise it as far as needed to reach
      * a sensible f/8 @ 1/60s combo at this screen's metered light level -
@@ -887,13 +964,13 @@ static void disp_panel_recompute(disp_panel_t* panel)
     if (panel->iso_auto)
     {
         float base_ev = lm_ev_from_aperture_shutter(8.0f, 1.0f / 60.0f);
-        float needed_iso = 100.0f * exp2f(base_ev - source_ev100 - extra_stops - cmp);
+        float needed_iso = 100.0f * exp2f(base_ev - source_ev100 - extra_stops - cmp_ev);
         if (needed_iso < 100.0f) needed_iso = 100.0f;
         panel->iso_index = lm_nearest_option(isoOptions, ARRAY_LEN(isoOptions), needed_iso, 1);
     }
 
     float iso = lm_parse_stop_token(isoOptions[panel->iso_index]);
-    float target_ev = lm_ev_at_iso(source_ev100, iso) + cmp + extra_stops;
+    float target_ev = lm_ev_at_iso(source_ev100, iso) + cmp_ev + extra_stops;
 
     if (panel->priority_mode == PRIORITY_PROGRAM)
     {
@@ -932,7 +1009,8 @@ static void disp_panel_recompute(disp_panel_t* panel)
         lm_parse_stop_token(fstOptions[panel->fst_index]),
         lm_parse_stop_token(spdOptions[panel->spd_index]));
 
-    disp_panel_set_arrow_from_error(panel, actual_ev - target_ev);
+    /* A higher settings EV (log2(N^2 / t)) lets in *less* light. */
+    disp_panel_set_arrow_from_error(panel, target_ev - actual_ev);
     disp_panel_redraw(panel);
 }
 
@@ -964,6 +1042,7 @@ static void disp_panel_draw_horizon(disp_panel_t* panel, fb_t* fb)
     }
 
     /* Rotating needle - the actual tilt reading, single ray from the pivot. */
+    if (panel->have & HAVE_ROLL)
     {
         float rad = DEG2RAD(base_deg + effective_deg);
         float sx = -cosf(rad), sy = -sinf(rad);
@@ -986,6 +1065,7 @@ static void disp_panel_draw_horizon(disp_panel_t* panel, fb_t* fb)
         draw_line(fb, x1, y1, x2, y2, COLOR_WHITE);
     }
 
+    if (!(panel->have & HAVE_ROLL)) return;
     char rollbuf[8];
     snprintf(rollbuf, sizeof(rollbuf), "%.0f", (double)effective_deg);
     int32_t roll_y = (panel->priority_mode == PRIORITY_SHUTTER) ? (cy - 13) : (cy + 6);
@@ -1000,6 +1080,12 @@ static void disp_panel_draw_horizon(disp_panel_t* panel, fb_t* fb)
 #define CT_GRADIENT_LO 2000.0f
 #define CT_GRADIENT_HI 10000.0f
 
+static void format_color(const disp_panel_t* panel, unsigned bit, const char* label, int value, char* buf, size_t buf_size)
+{
+    if (panel->have & bit) snprintf(buf, buf_size, "%s%3d", label, value);
+    else                   snprintf(buf, buf_size, "%s --", label);
+}
+
 static void disp_panel_draw_colorimeter(disp_panel_t* panel, fb_t* fb)
 {
     /* Swatch - what the current reading actually looks like. */
@@ -1010,24 +1096,24 @@ static void disp_panel_draw_colorimeter(disp_panel_t* panel, fb_t* fb)
             clamp_u8_int(panel->colorR),
             clamp_u8_int(panel->gVal),
             clamp_u8_int(panel->bVal));
-        fb_fill_rect(fb, fill_area, swatch);
+        if ((panel->have & HAVE_RGB) == HAVE_RGB) fb_fill_rect(fb, fill_area, swatch);
         draw_rect_border(fb, border_area, COLOR_WHITE);
     }
 
     /* Compact L*u*v* / RGB numbers beside the swatch. */
     char buf[16];
-    snprintf(buf, sizeof(buf), "L*%3d", panel->lsVal);
+    format_color(panel, HAVE_LS, "L*", panel->lsVal, buf, sizeof(buf));
     draw_text(fb, 42, 1, COLOR_WHITE, buf);
-    snprintf(buf, sizeof(buf), "u*%3d", panel->usVal);
+    format_color(panel, HAVE_US, "u*", panel->usVal, buf, sizeof(buf));
     draw_text(fb, 42, 11, COLOR_WHITE, buf);
-    snprintf(buf, sizeof(buf), "v*%3d", panel->vsVal);
+    format_color(panel, HAVE_VS, "v*", panel->vsVal, buf, sizeof(buf));
     draw_text(fb, 42, 21, COLOR_WHITE, buf);
 
-    snprintf(buf, sizeof(buf), "R%3d", panel->colorR);
+    format_color(panel, HAVE_R, "R", panel->colorR, buf, sizeof(buf));
     draw_text(fb, 86, 1, COLOR_WHITE, buf);
-    snprintf(buf, sizeof(buf), "G%3d", panel->gVal);
+    format_color(panel, HAVE_G, "G", panel->gVal, buf, sizeof(buf));
     draw_text(fb, 86, 11, COLOR_WHITE, buf);
-    snprintf(buf, sizeof(buf), "B%3d", panel->bVal);
+    format_color(panel, HAVE_B, "B", panel->bVal, buf, sizeof(buf));
     draw_text(fb, 86, 21, COLOR_WHITE, buf);
 
     /* Warm<->cool gradient strip with a marker at the current CT. */
@@ -1040,6 +1126,7 @@ static void disp_panel_draw_colorimeter(disp_panel_t* panel, fb_t* fb)
         draw_line(fb, x, 54, x, 63, fb_rgb((uint8_t)r, (uint8_t)g, (uint8_t)b));
     }
 
+    if (!(panel->have & HAVE_CT)) return;
     float frac = (panel->ctVal - CT_GRADIENT_LO) / (CT_GRADIENT_HI - CT_GRADIENT_LO);
     if (!(frac > 0.0f)) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
@@ -1053,6 +1140,16 @@ static void disp_panel_draw_colorimeter(disp_panel_t* panel, fb_t* fb)
 /* ------------------------------------------------------------------------
  * Rendering
  * ------------------------------------------------------------------------ */
+
+#define NO_READING "--"
+
+static const char* format_reading(const disp_panel_t* panel, unsigned bit, float value, int decimals,
+                                  char* buf, size_t buf_size)
+{
+    if (!(panel->have & bit)) return NO_READING;
+    snprintf(buf, buf_size, "%.*f", decimals, (double)value);
+    return buf;
+}
 
 static void disp_panel_redraw(disp_panel_t* panel)
 {
@@ -1111,7 +1208,7 @@ static void disp_panel_redraw(disp_panel_t* panel)
 
             if (panel->menu_index == MENU_S2)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.0f K", (double)panel->ctVal); drawValue = numbuf; }
+                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.0f K", (double)panel->ctVal); drawValue = (panel->have & HAVE_CT) ? numbuf : NO_READING; }
             }
             else if (i == iso_idx(panel))
             {
@@ -1139,11 +1236,12 @@ static void disp_panel_redraw(disp_panel_t* panel)
             }
             else if (i == fstop_idx(panel))
             {
-                drawValue = fstOptions[panel->fst_index];
+                drawValue = fstop_known(panel) ? fstOptions[panel->fst_index] : NO_READING;
             }
             else if (i == spd_idx(panel))
             {
-                drawValue = format_spd_display(spdOptions[panel->spd_index], spd_buf, sizeof(spd_buf));
+                drawValue = spd_known(panel)
+                    ? format_spd_display(spdOptions[panel->spd_index], spd_buf, sizeof(spd_buf)) : NO_READING;
             }
             else if (i == cmp_idx(panel))
             {
@@ -1153,31 +1251,31 @@ static void disp_panel_redraw(disp_panel_t* panel)
             }
             else if (panel->menu_index == MENU_C1)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evVal); drawValue = numbuf; }
-                else if (i == 1) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->ctVal); drawValue = numbuf; }
+                if (i == 0) { drawValue = format_reading(panel, HAVE_EV, panel->evVal, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 1) { drawValue = format_reading(panel, HAVE_CT, panel->ctVal, 1, numbuf, sizeof(numbuf)); }
             }
             else if (panel->menu_index == MENU_A1)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evVal1); drawValue = numbuf; }
-                else if (i == 1) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evVal2); drawValue = numbuf; }
-                else if (i == 2) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evValDelta); drawValue = numbuf; }
+                if (i == 0) { drawValue = format_reading(panel, HAVE_EV1, panel->evVal1, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 1) { drawValue = format_reading(panel, HAVE_EV2, panel->evVal2, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 2) { drawValue = format_reading(panel, HAVE_EV_DELTA, panel->evValDelta, 1, numbuf, sizeof(numbuf)); }
             }
             else if (panel->menu_index == MENU_Z1)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evVal1); drawValue = numbuf; }
-                else if (i == 1) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->evVal2); drawValue = numbuf; }
-                else if (i == 2) { snprintf(numbuf, sizeof(numbuf), "%.0f", (double)panel->ctVal); drawValue = numbuf; }
+                if (i == 0) { drawValue = format_reading(panel, HAVE_EV1, panel->evVal1, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 1) { drawValue = format_reading(panel, HAVE_EV2, panel->evVal2, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 2) { drawValue = format_reading(panel, HAVE_CT, panel->ctVal, 0, numbuf, sizeof(numbuf)); }
             }
             else if (panel->menu_index == MENU_F1)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->meterEv100); drawValue = numbuf; }
+                if (i == 0) { drawValue = format_reading(panel, HAVE_METER_EV, panel->meterEv100, 1, numbuf, sizeof(numbuf)); }
                 else if (i == 1) { snprintf(numbuf, sizeof(numbuf), "%d:1", panel->rVal); drawValue = numbuf; }
             }
             else if (panel->menu_index == MENU_F2)
             {
-                if (i == 0) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->ftDelta); drawValue = numbuf; }
-                else if (i == 1) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->f1t); drawValue = numbuf; }
-                else if (i == 2) { snprintf(numbuf, sizeof(numbuf), "%.1f", (double)panel->f2t); drawValue = numbuf; }
+                if (i == 0) { drawValue = format_reading(panel, HAVE_FT_DELTA, panel->ftDelta, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 1) { drawValue = format_reading(panel, HAVE_F1T, panel->f1t, 1, numbuf, sizeof(numbuf)); }
+                else if (i == 2) { drawValue = format_reading(panel, HAVE_F2T, panel->f2t, 1, numbuf, sizeof(numbuf)); }
             }
         }
 
@@ -1201,6 +1299,16 @@ static void disp_panel_redraw(disp_panel_t* panel)
 
             draw_label(fb, b->rect.x1 + TEXT_PADDING, top, text_color, b->text, is_ft_delta);
             draw_text(fb, b->rect.x1 + TEXT_PADDING, top + line_h, text_color, drawValue);
+
+            if (disp_panel_is_shooting_menu(panel->menu_index) && i == cmp_idx(panel))
+            {
+                /* Up: + means more light. Down: + means less. */
+                int32_t tx = b->rect.x1 + TEXT_PADDING + label_w + 1;
+                int32_t base_y = panel->cmp_adds_light ? top + 4 : top + 2;
+                int32_t tip_y  = panel->cmp_adds_light ? top + 2 : top + 4;
+                draw_triangle(fb, fb_point_t{ tx, base_y }, fb_point_t{ tx + 4, base_y },
+                              fb_point_t{ tx + 2, tip_y }, text_color);
+            }
         }
         else
         {
@@ -1268,7 +1376,7 @@ static void disp_panel_redraw(disp_panel_t* panel)
                 draw_text(fb, EXPOSURE_BAR_RIGHT - w, 50, COLOR_WHITE, "OVR");
             }
         }
-        else
+        else if (panel->solved)
         {
             fb_point_t p0 = { panel->arrow_position - 4, 52 };
             fb_point_t p1 = { panel->arrow_position + 4, 52 };
@@ -1283,6 +1391,13 @@ static void disp_panel_redraw(disp_panel_t* panel)
         int32_t marker_y = (panel->priority_mode == PRIORITY_APERTURE) ? 16 : 32;
         int32_t marker_w = text_width("P>");
         draw_text(fb, 80 - marker_w - 2, marker_y + 3, COLOR_YELLOW, "P>");
+    }
+
+    /* In a spot every screen leaves empty. */
+    if (panel->sensor.read && panel->sensor.simulated)
+    {
+        if (panel->menu_index == MENU_S2) draw_text(fb, 44, 36, COLOR_YELLOW, "SIM");
+        else                              draw_text(fb, 4, 20, COLOR_YELLOW, "SIM");
     }
 
     panel->dirty = true;
