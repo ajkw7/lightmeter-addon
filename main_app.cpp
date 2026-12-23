@@ -4,8 +4,11 @@
  * from disp_panel_framebuffer() and forwards arrow/Enter keys to
  * input_handler_handle_key().
  *
+ * The readings are made up (sim_sensor.h), and the panel marks them "SIM".
+ *
  * On target MCU hardware, replace this file with your SPI-OLED flush
- * loop and GPIO/keypad polling.
+ * loop and GPIO/keypad polling, and attach an lm_sensor_t that reads the
+ * real sensor.
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,6 +16,9 @@
 #endif
 #include <windows.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+#include "sim_sensor.h"
 #include "top_frame.h"
 
 namespace
@@ -142,6 +148,13 @@ int main(void)
     AppState state = {};
     state.frame = top_frame_create("Lightmeter Add-on");
     if (!state.frame) return -1;
+
+    srand((unsigned)time(NULL)); /* so the readings vary run to run */
+    sim_sensor_t sim;
+    const lm_sensor_t sensor = sim_sensor_init(&sim);
+    disp_panel_set_sensor(state.frame->panel, &sensor);
+    disp_panel_read_all(state.frame->panel);
+    disp_panel_set_roll_deg(state.frame->panel, 0.0f);
 
     HINSTANCE hinst = GetModuleHandleW(NULL);
 
