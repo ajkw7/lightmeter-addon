@@ -92,6 +92,13 @@ if (BUILD_TESTING)
     add_test(NAME LightmeterCLIFilmShort COMMAND LightmeterCLI --ev 12 --aperture 8 --film hp5)
     set_tests_properties(LightmeterCLIFilmShort PROPERTIES
         PASS_REGULAR_EXPRESSION "Corrected time: 1/64 s \\(no correction needed\\)")
+    # Between 1/2 s and 1 s there is no 1/N: 0.75 s, and 0.5 s corrected to 0.81 s.
+    add_test(NAME LightmeterCLIShutterNoFraction COMMAND LightmeterCLI --ev 5 --shutter 0.75)
+    set_tests_properties(LightmeterCLIShutterNoFraction PROPERTIES
+        PASS_REGULAR_EXPRESSION "Shutter: 0\\.75 s \\(")
+    add_test(NAME LightmeterCLIFilmNoFraction COMMAND LightmeterCLI --ev 5 --shutter 0.5 --film trix)
+    set_tests_properties(LightmeterCLIFilmNoFraction PROPERTIES
+        PASS_REGULAR_EXPRESSION "Metered time:   1/2 s.*Corrected time: 0\\.81 s \\(\\+0\\.70 stops\\)")
     add_test(NAME LightmeterCLICustomExponent COMMAND LightmeterCLI --ev 0 --aperture 4 --reciprocity-exponent 1.5 --json)
     set_tests_properties(LightmeterCLICustomExponent PROPERTIES
         PASS_REGULAR_EXPRESSION "\"shutter_seconds\":16,\"reciprocity_exponent\":1\\.5,\"corrected_shutter_seconds\":64,\"reciprocity_stops\":2\\.0000}")

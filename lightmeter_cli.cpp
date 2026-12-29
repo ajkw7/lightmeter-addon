@@ -69,8 +69,11 @@ namespace
             out << "invalid";
             return out.str();
         }
-        if (seconds < 0.95f && (1.0f / seconds) <= 1e9f)
-            out << "1/" << std::fixed << std::setprecision(0) << std::round(1.0f / seconds) << " s";
+        const float whole = std::round(1.0f / seconds);
+        if (seconds < 0.95f && std::fabs(whole * seconds - 1.0f) > 0.05f)
+            out << std::fixed << std::setprecision(2) << seconds << " s"; // 0.75 s is not close to any 1/N
+        else if (seconds < 0.95f && whole <= 1e9f)
+            out << "1/" << std::fixed << std::setprecision(0) << whole << " s";
         else if (seconds < 0.95f)
             out << std::scientific << std::setprecision(2) << seconds << " s";
         else
